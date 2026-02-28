@@ -1,0 +1,233 @@
+
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streams Monitor</title>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+
+<style>
+  body{background:#000;margin:0;font-family:Arial;color:#fff;}
+  .topbar{position:sticky;top:0;z-index:10;background:#0b0b0b;padding:10px;display:flex;gap:8px;flex-wrap:wrap;border-bottom:1px solid #222;align-items:center;}
+  button{background:#111;color:#fff;border:1px solid #333;padding:8px 12px;border-radius:8px;cursor:pointer;}
+  button:hover{background:#151515;}
+  input{flex:1;min-width:260px;padding:8px;border-radius:8px;border:1px solid #333;background:#000;color:#fff;}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;padding:10px;}
+  .cell{position:relative;border:2px solid #222;border-radius:12px;overflow:hidden;background:#000;}
+  .cell.dragging{opacity:.55;}
+  video{width:100%;height:22vh;background:#000;display:block;}
+  .label{position:absolute;bottom:8px;left:8px;background:rgba(0,0,0,.6);padding:3px 8px;border-radius:20px;font-size:12px;}
+  .actions{position:absolute;top:8px;right:8px;display:flex;gap:6px;}
+  .small{padding:5px 7px;font-size:12px;border-radius:8px;}
+  .toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:rgba(0,0,0,.8);border:1px solid rgba(255,255,255,.12);padding:8px 10px;border-radius:10px;font-size:13px;opacity:0;transition:.2s;pointer-events:none;}
+  .toast.show{opacity:1;}
+</style>
+</head>
+
+<body>
+  <div class="topbar">
+    <button onclick="muteAll()">Mute</button>
+    <button onclick="unmuteAll()">Unmute</button>
+    <button onclick="reloadAll()">Reload</button>
+
+    <input id="url" placeholder="ألصق رابط m3u8 هنا...">
+    <button onclick="addStream()">Add</button>
+    <button onclick="saveList()">Save</button>
+    <button onclick="loadList()">Load</button>
+  </div>
+
+  <div id="grid" class="grid"></div>
+  <div id="toast" class="toast"></div>
+
+<script>
+  // ✅ القنوات جاهزة من البداية (روابطك)
+  let streams = [
+    "https://d18b0e6mopany4.cloudfront.net/out/v1/1a7c55961dec4c72b51d79e5d9216cff/index_4.m3u8",
+    "https://live-hls-web-aja-gcp.thehlive.com/AJA/01.m3u8",
+    "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-alarabiya/7f90de73d777d04f3dada92f90d35c44/manifest/video/1080p2400kbps/video.m3u8",
+    "https://shd-gcp-live.edgenextcdn.net/live/bitmovin-hadath/2ff87ec4c2f3ede35295a20637d9f8fd/manifest/video/1080p2400kbps/video.m3u8",
+    "https://jrtv-live.ercdn.net/jordanhd/jordanhd_720p.m3u8?DVR&v=2a00a041e929f800a00557ba96db9df4",
+    "https://edge.fastpublish.me/live/tracks-v1a1/mono.m3u8",
+    "https://mdnlv.cdn.octivid.com/almdn/smil:mpegts.stream.smil/playlist.m3u8",
+    "https://mako-streaming.akamaized.net/direct/hls/live/2033791/k12dvr/hdntl=exp=1772359734~acl=%2f*~data=hdntl~hmac=4eb353ecdd64d9350e8f1455e94e1da87208e6084b1830732f816f7a0bcd2a42/index_1400.m3u8",
+    "https://fastly.live.brightcove.com/6386790215112/eu-central-1/5377161796001/eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJob3N0IjoiZXJmajYzLmVncmVzcy53YzQ3bTEiLCJhY2NvdW50X2lkIjoiNTM3NzE2MTc5NjAwMSIsImVobiI6ImZhc3RseS5saXZlLmJyaWdodGNvdmUuY29tIiwiaXNzIjoiYmxpdmUtcGxheWJhY2stc291cmNlLWFwaSIsInN1YiI6InBhdGhtYXB0b2tlbiIsImF1ZCI6WyI1Mzc3MTYxNzk2MDAxIl0sImp0aSI6IjYzODY3OTAyMTUxMTIifQ.8ZawImK7DfcrrXeAT2OVZ62qQJrJiBaoc7Y1DNNq1bg/chunklist__3.m3u8"
+  ];
+
+  const players = new Map(); // video -> {hls,url}
+  let dragged = null;
+
+  function toast(msg){
+    const t=document.getElementById("toast");
+    t.textContent=msg;
+    t.classList.add("show");
+    clearTimeout(toast._tm);
+    toast._tm=setTimeout(()=>t.classList.remove("show"), 2000);
+  }
+
+  function destroy(video){
+    const p = players.get(video);
+    if(!p) return;
+    try{ if(p.hls) p.hls.destroy(); }catch(e){}
+    players.delete(video);
+  }
+
+  function play(video, url){
+    destroy(video);
+
+    // Safari / iOS native HLS
+    if(video.canPlayType("application/vnd.apple.mpegurl")){
+      video.src = url;
+      players.set(video,{hls:null,url});
+      return;
+    }
+
+    if(Hls.isSupported()){
+      const hls = new Hls({maxBufferLength:8, liveSyncDuration:2});
+      hls.loadSource(url);
+      hls.attachMedia(video);
+      players.set(video,{hls,url});
+    }
+  }
+
+  function renumber(){
+    [...document.querySelectorAll(".cell")].forEach((c,i)=>{
+      c.querySelector(".label").textContent = "#"+(i+1);
+      c.dataset.index = String(i);
+    });
+  }
+
+  function syncStreamsFromDom(){
+    streams = [...document.querySelectorAll(".cell")].map(c=>c.dataset.url);
+    renumber();
+  }
+
+  function createCell(url, index){
+    const grid = document.getElementById("grid");
+
+    const cell=document.createElement("div");
+    cell.className="cell";
+    cell.draggable=true;
+    cell.dataset.url=url;
+    cell.dataset.index=String(index);
+
+    const video=document.createElement("video");
+    video.controls=true;
+    video.autoplay=true;
+    video.muted=true;
+    video.playsInline=true;
+
+    const label=document.createElement("div");
+    label.className="label";
+    label.textContent="#"+(index+1);
+
+    const actions=document.createElement("div");
+    actions.className="actions";
+
+    const del=document.createElement("button");
+    del.className="small";
+    del.textContent="🗑";
+    del.title="Delete";
+    del.onclick=(e)=>{
+      e.stopPropagation();
+      destroy(video);
+      cell.remove();
+      syncStreamsFromDom();
+      toast("تم الحذف");
+    };
+
+    const reload=document.createElement("button");
+    reload.className="small";
+    reload.textContent="↻";
+    reload.title="Reload";
+    reload.onclick=(e)=>{
+      e.stopPropagation();
+      play(video, url);
+      video.play().catch(()=>{});
+    };
+
+    actions.append(reload, del);
+
+    // Drag & Drop بدون Reload
+    cell.ondragstart=()=>{
+      dragged = cell;
+      cell.classList.add("dragging");
+    };
+    cell.ondragend=()=>{
+      cell.classList.remove("dragging");
+      dragged = null;
+      syncStreamsFromDom();
+    };
+    cell.ondragover=(e)=>{
+      e.preventDefault();
+      if(!dragged || dragged===cell) return;
+
+      const rect = cell.getBoundingClientRect();
+      const before = (e.clientY - rect.top) < (rect.height/2);
+      if(before) grid.insertBefore(dragged, cell);
+      else grid.insertBefore(dragged, cell.nextSibling);
+      renumber();
+    };
+
+    cell.appendChild(video);
+    cell.appendChild(actions);
+    cell.appendChild(label);
+
+    play(video, url);
+
+    return cell;
+  }
+
+  function render(){
+    const grid=document.getElementById("grid");
+    grid.innerHTML="";
+    streams.forEach((s,i)=>grid.appendChild(createCell(s,i)));
+  }
+
+  function addStream(){
+    const u=document.getElementById("url").value.trim();
+    if(!u) return;
+    streams.push(u);
+    document.getElementById("grid").appendChild(createCell(u, streams.length-1));
+    document.getElementById("url").value="";
+    renumber();
+    toast("تمت الإضافة");
+  }
+
+  function muteAll(){ document.querySelectorAll("video").forEach(v=>v.muted=true); }
+  function unmuteAll(){
+    document.querySelectorAll("video").forEach(v=>{
+      v.muted=false;
+      v.play().catch(()=>{});
+    });
+  }
+
+  function reloadAll(){
+    document.querySelectorAll("video").forEach(v=>{
+      const p=players.get(v);
+      if(p) play(v, p.url);
+    });
+    toast("Reload All");
+  }
+
+  function saveList(){
+    localStorage.setItem("streams_list", JSON.stringify(streams));
+    toast("تم الحفظ");
+  }
+
+  function loadList(){
+    const raw = localStorage.getItem("streams_list");
+    if(!raw){ toast("ما في قائمة محفوظة"); return; }
+    const arr = JSON.parse(raw);
+    if(Array.isArray(arr)){
+      streams = arr;
+      render();
+      toast("تم التحميل");
+    }
+  }
+
+  render();
+</script>
+
+</body>
+</html>
